@@ -1,0 +1,891 @@
+#Aperture Photometry
+
+import numpy as np
+from astropy.io import fits
+from astropy.stats import mad_std
+from astropy.modeling import models, fitting
+from astropy.table import Table
+from photutils.detection import DAOStarFinder
+from photutils.background import Background2D, MedianBackground
+from photutils.aperture import CircularAperture, CircularAnnulus, aperture_photometry
+
+def load_fits(filename):
+    with fits.open(filename) as hdul:
+        return hdul[0].data, hdul[0].header
+
+def estimate_fwhm(image):
+    sigma = mad_std(image)
+    daofind = DAOStarFinder(threshold=5*sigma, fwhm=3.0, min_separation=15)
+    sources = daofind(image - np.median(image))
+    flux = sources["flux"]
+    lo, hi = np.percentile(flux, [90, 92])
+    bright = sources[(flux > lo) & (flux < hi)]
+    fitter = fitting.TRFLSQFitter()
+    fwhms = []
+    for s in bright:
+        x, y = int(s["xcentroid"]), int(s["ycentroid"])
+        cutout = image[y-12:y+13, x-12:x+13]
+        if cutout.shape != (25, 25):
+            continue
+        cutout -= np.median(image)
+        yy, xx = np.mgrid[:25, :25]
+        amp = cutout.max()
+        g0 = models.Gaussian2D(amp, 12, 12, 2, 2)
+        g = fitter(g0, xx, yy, cutout)
+        fwhms.append(2.355*np.mean([g.x_stddev.value, g.y_stddev.value]))
+    return np.median(fwhms)
+
+M13_R_image, M13_R_header = load_fits("M13_R_crop.fits")
+M13_B_image, M13_B_header = load_fits("M13_B_crop.fits")
+
+median_fwhm = estimate_fwhm(M13_R_image)
+
+bkg = Background2D(M13_R_image, box_size=50, filter_size=3,
+                   bkg_estimator=MedianBackground())
+bkg_sigma = bkg.background_rms_median
+
+daofind = DAOStarFinder(threshold=5*bkg_sigma, fwhm=median_fwhm)
+sources = daofind(M13_R_image - bkg.background_median)
+sources = Table(sources)
+
+positions = list(zip(sources["xcentroid"], sources["ycentroid"]))
+
+r_ap = 1.0 * median_fwhm
+r_in = 3.0 * median_fwhm
+r_out = 4.0 * median_fwhm
+
+ap = CircularAperture(positions, r=r_ap)
+an = CircularAnnulus(positions, r_in=r_in, r_out=r_out)
+
+phot_R = aperture_photometry(M13_R_image, ap)
+bkg_R = aperture_photometry(M13_R_image, an)
+
+bkg_mean = bkg_R["aperture_sum"] / an.area
+bkg_sum = bkg_mean * ap.area
+net_flux_R = phot_R["aperture_sum"] - bkg_sum
+
+gain = M13_R_header.get("NEWGAIN", 1.0)
+readnoise = M13_R_header.get("NEWREADN", 5.0)
+
+src_e = net_flux_R * gain
+bkg_e = bkg_sum * gain
+rn_e = ap.area * readnoise**2
+
+flux_err_R = np.sqrt(src_e + bkg_e + rn_e) / gain
+
+valid = net_flux_R > 0
+zmag = 25
+
+phot_R["net_flux"] = net_flux_R
+phot_R["flux_err"] = flux_err_R
+phot_R["mag"] = np.nan
+phot_R["mag_err"] = np.nan
+phot_R["mag"][valid] = -2.5*np.log10(net_flux_R[valid]) + zmag
+phot_R["mag_err"][valid] = 1.0857 * flux_err_R[valid] / net_flux_R[valid]
+
+phot_B = aperture_photometry(M13_B_image, ap)
+bkg_B = aperture_photometry(M13_B_image, an)
+
+bkg_mean_B = bkg_B["aperture_sum"] / an.area
+bkg_sum_B = bkg_mean_B * ap.area
+net_flux_B = phot_B["aperture_sum"] - bkg_sum_B
+
+gain_B = M13_B_header.get("NEWGAIN", 1.0)
+readnoise_B = M13_B_header.get("NEWREADN", 5.0)
+
+src_e_B = net_flux_B * gain_B
+bkg_e_B = bkg_sum_B * gain_B
+rn_e_B = ap.area * readnoise_B**2
+
+flux_err_B = np.sqrt(src_e_B + bkg_e_B + rn_e_B) / gain_B
+
+valid_B = net_flux_B > 0
+
+phot_B["net_flux"] = net_flux_B
+phot_B["flux_err"] = flux_err_B
+phot_B["mag"] = np.nan
+phot_B["mag_err"] = np.nan
+phot_B["mag"][valid_B] = -2.5*np.log10(net_flux_B[valid_B]) + zmag
+phot_B["mag_err"][valid_B] = 1.0857 * flux_err_B[valid_B] / net_flux_B[valid_B]
+
+phot_R.write("M13_R_aperture_photometry.csv", format="csv", overwrite=True)
+phot_B.write("M13_B_aperture_photometry.csv", format="csv", overwrite=True)
+
+
+#PSF-Fitting Photometry:
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+from astropy.io import fits
+from astropy.table import Table
+from astropy.nddata import NDData
+from astropy.modeling import fitting
+
+from photutils.detection import DAOStarFinder
+from photutils.psf import EPSFBuilder, extract_stars, PSFPhotometry, SourceGrouper
+from photutils.background import MMMBackground, LocalBackground
+
+
+def load_fits(filename):
+    with fits.open(filename) as hdul:
+        return hdul[0].data, hdul[0].header
+
+
+def write_ds9_regions_from_table(filename, tab, xcol, ycol, idcol="id",
+                                radius=3, x_offset=1, y_offset=3, color="green"):
+    with open(filename, "w") as reg:
+        reg.write("# Region file format: DS9 version 4.1\n")
+        reg.write(f'global color={color} font="helvetica 10 normal" select=1\n')
+        for row in tab:
+            x = float(row[xcol]) + x_offset
+            y = float(row[ycol]) + y_offset
+            label = row[idcol] if idcol in tab.colnames else ""
+            reg.write(f'circle({x:.2f}, {y:.2f}, {radius}) #text="{label}"\n')
+
+
+def select_isolated_psf_stars(phot_table, flux_col, xcol, ycol, image_width, image_height,
+                             median_fwhm, separation_multiplier=5,
+                             flux_percentiles=(85, 98)):
+    min_sep = separation_multiplier * median_fwhm
+    flux = phot_table[flux_col]
+    lo = np.percentile(flux, flux_percentiles[0])
+    hi = np.percentile(flux, flux_percentiles[1])
+    bright = phot_table[(flux > lo) & (flux < hi)]
+    isolated_rows = []
+    all_x = np.array(phot_table[xcol])
+    all_y = np.array(phot_table[ycol])
+    for row in bright:
+        x1 = float(row[xcol])
+        y1 = float(row[ycol])
+        if (x1 < min_sep or x1 > (image_width - min_sep) or
+            y1 < min_sep or y1 > (image_height - min_sep)):
+            continue
+        distances = np.sqrt((all_x - x1)**2 + (all_y - y1)**2)
+        if np.sum((distances < min_sep) & (distances > 0)) == 0:
+            isolated_rows.append(row)
+    return Table(rows=isolated_rows)
+
+
+def build_epsf(image, positions_table, cutout_size=25, oversampling=1, maxiters=10):
+    nd = NDData(data=image)
+    stars = extract_stars(nd, positions_table, size=cutout_size)
+    epsf_builder = EPSFBuilder(oversampling=oversampling, maxiters=maxiters, progress_bar=False)
+    epsf, fitted_stars = epsf_builder(stars)
+    return epsf, fitted_stars
+
+
+def run_psf_photometry(image_bkg_sub, median_fwhm, bkg_sigma, epsf,
+                       fit_shape=7, finder_threshold_sigma=3.0, maxiters=30):
+    finder = DAOStarFinder(threshold=finder_threshold_sigma * bkg_sigma, fwhm=median_fwhm)
+    grouper = SourceGrouper(min_separation=2 * median_fwhm)
+    psf_phot = PSFPhotometry(
+        psf_model=epsf,
+        fit_shape=fit_shape,
+        finder=finder,
+        grouper=grouper,
+        fitter=fitting.TRFLSQFitter(),
+        fitter_maxiters=maxiters,
+        xy_bounds=(median_fwhm + 1),
+        aperture_radius=median_fwhm,
+        localbkg_estimator=LocalBackground(inner_radius=4 * median_fwhm, outer_radius=6 * median_fwhm),
+        group_warning_threshold=100,
+    )
+    results = psf_phot(image_bkg_sub)
+    return results, psf_phot
+
+
+def add_magnitudes(psf_table, header, zmag=25.0):
+    gain = float(header.get("NEWGAIN", 1.0))
+    readnoise = float(header.get("NEWREADN", header.get("NEWREADIN", 5.0)))
+    if "flux_fit" not in psf_table.colnames:
+        raise KeyError(f"Expected 'flux_fit' in PSF table. Columns: {psf_table.colnames}")
+    flux_fit = np.array(psf_table["flux_fit"], dtype=float)
+    if "flux_unc" in psf_table.colnames:
+        flux_unc = np.array(psf_table["flux_unc"], dtype=float)
+    elif "flux_err" in psf_table.colnames:
+        flux_unc = np.array(psf_table["flux_err"], dtype=float)
+    else:
+        flux_e = np.maximum(flux_fit * gain, 0.0)
+        flux_unc = np.sqrt(flux_e + readnoise**2) / gain
+    valid = flux_fit > 0
+    mag = np.full(len(flux_fit), np.nan)
+    mag_err = np.full(len(flux_fit), np.nan)
+    mag[valid] = -2.5 * np.log10(flux_fit[valid]) + zmag
+    mag_err[valid] = 1.0857 * (flux_unc[valid] / flux_fit[valid])
+    psf_table["mag"] = mag
+    psf_table["mag_err"] = mag_err
+    return psf_table
+
+
+median_fwhm = 2.81
+bkg_sigma = 10.56
+ap_phot_csv = "aperture_photometry_results.csv"
+
+ap_tab = Table.read(ap_phot_csv, format="csv")
+
+M13_R_image, M13_R_header = load_fits("M13_R_crop.fits")
+wR, hR = int(M13_R_header["NAXIS1"]), int(M13_R_header["NAXIS2"])
+
+for c in ["R_net_flux", "R_xcenter", "R_ycenter"]:
+    if c not in ap_tab.colnames:
+        raise KeyError(f"Missing '{c}' in {ap_phot_csv}. Columns: {ap_tab.colnames}")
+
+iso_R = select_isolated_psf_stars(ap_tab, "R_net_flux", "R_xcenter", "R_ycenter", wR, hR, median_fwhm)
+print(f"Selected {len(iso_R)} isolated stars for R-band PSF modelling.")
+write_ds9_regions_from_table("M13_R_PSF_stars.reg", iso_R, "R_xcenter", "R_ycenter", radius=3, color="green")
+
+bkg_est = MMMBackground()
+M13_R_bkg_sub = M13_R_image - bkg_est(M13_R_image)
+
+pos_R = Table()
+pos_R["x"] = [float(r["R_xcenter"]) for r in iso_R]
+pos_R["y"] = [float(r["R_ycenter"]) for r in iso_R]
+
+epsf_R, _ = build_epsf(M13_R_bkg_sub, pos_R, cutout_size=25, oversampling=1, maxiters=10)
+
+plt.figure(figsize=(6, 5))
+plt.imshow(epsf_R.data, origin="lower", interpolation="none")
+plt.title("M13_R Empirical ePSF")
+plt.colorbar()
+plt.tight_layout()
+plt.savefig("M13_R_empirical_psf.png", dpi=200)
+plt.show()
+
+tab_R, psf_R = run_psf_photometry(M13_R_bkg_sub, median_fwhm, bkg_sigma, epsf_R)
+tab_R = add_magnitudes(tab_R, M13_R_header, zmag=25.0)
+print(tab_R)
+
+res_R = psf_R.make_residual_image(M13_R_bkg_sub)
+plt.figure(figsize=(12, 6))
+plt.imshow(res_R, origin="lower", cmap="gray",
+           vmin=np.percentile(res_R, 5), vmax=np.percentile(res_R, 95))
+plt.title("Residual Image After R-band PSF Subtraction")
+plt.colorbar()
+plt.tight_layout()
+plt.show()
+
+fits.writeto("M13_R_ePSF_residual_image.fits", res_R, overwrite=True)
+tab_R.write("M13_R_PSF_photometry_results.csv", format="csv", overwrite=True)
+
+
+M13_B_image, M13_B_header = load_fits("M13_B_crop.fits")
+wB, hB = int(M13_B_header["NAXIS1"]), int(M13_B_header["NAXIS2"])
+
+for c in ["B_net_flux", "B_xcenter", "B_ycenter"]:
+    if c not in ap_tab.colnames:
+        raise KeyError(f"Missing '{c}' in {ap_phot_csv}. Columns: {ap_tab.colnames}")
+
+iso_B = select_isolated_psf_stars(ap_tab, "B_net_flux", "B_xcenter", "B_ycenter", wB, hB, median_fwhm)
+print(f"Selected {len(iso_B)} isolated stars for B-band PSF modelling.")
+write_ds9_regions_from_table("M13_B_PSF_stars.reg", iso_B, "B_xcenter", "B_ycenter", radius=3, color="green")
+
+M13_B_bkg_sub = M13_B_image - bkg_est(M13_B_image)
+
+pos_B = Table()
+pos_B["x"] = [float(r["B_xcenter"]) for r in iso_B]
+pos_B["y"] = [float(r["B_ycenter"]) for r in iso_B]
+
+epsf_B, _ = build_epsf(M13_B_bkg_sub, pos_B, cutout_size=25, oversampling=1, maxiters=10)
+
+plt.figure(figsize=(6, 5))
+plt.imshow(epsf_B.data, origin="lower", interpolation="none")
+plt.title("M13_B Empirical ePSF")
+plt.colorbar()
+plt.tight_layout()
+plt.savefig("M13_B_empirical_psf.png", dpi=200)
+plt.show()
+
+tab_B, psf_B = run_psf_photometry(M13_B_bkg_sub, median_fwhm, bkg_sigma, epsf_B)
+tab_B = add_magnitudes(tab_B, M13_B_header, zmag=25.0)
+print(tab_B)
+
+res_B = psf_B.make_residual_image(M13_B_bkg_sub)
+plt.figure(figsize=(12, 6))
+plt.imshow(res_B, origin="lower", cmap="gray",
+           vmin=np.percentile(res_B, 5), vmax=np.percentile(res_B, 95))
+plt.title("Residual Image After B-band PSF Subtraction")
+plt.colorbar()
+plt.tight_layout()
+plt.show()
+
+fits.writeto("M13_B_ePSF_residual_image.fits", res_B, overwrite=True)
+tab_B.write("M13_B_PSF_photometry_results.csv", format="csv", overwrite=True)
+
+
+
+#Spectroscopy Analysis
+
+
+import os
+from collections import defaultdict
+
+import numpy as np
+import matplotlib.pyplot as plt
+
+from astropy.io import fits
+from astropy.table import Table
+from astropy import units as u
+
+from ccdproc import CCDData, combine
+
+from scipy.signal import find_peaks
+from scipy.optimize import curve_fit
+from scipy.interpolate import UnivariateSpline
+from scipy.ndimage import gaussian_filter1d
+from numpy.polynomial.polynomial import Polynomial
+
+import ipywidgets as widgets
+from ipywidgets import Text, Button, VBox, Output
+from IPython.display import display
+
+
+bias = CCDData.read("bias_avg.fits", unit="adu")
+
+for fname in os.listdir("."):
+    if fname.lower().endswith(".fits") and not fname.lower().endswith(("_b.fits", "_bf.fits")):
+        ccd = CCDData.read(fname, unit="adu")
+        debiased = ccd.subtract(bias)
+        debiased.write(fname.replace(".fits", "_b.fits"), overwrite=True)
+
+groups = defaultdict(list)
+for fname in os.listdir("."):
+    if fname.lower().endswith(".fits"):
+        with fits.open(fname) as hdul:
+            obj = (hdul[0].header.get("OBJECT", "") or "").strip().lower()
+            imtype = (hdul[0].header.get("IMAGETYP", "") or "").strip().lower()
+        if obj:
+            groups[obj].append(fname)
+        if imtype:
+            groups[imtype].append(fname)
+
+for key in sorted(groups):
+    print(f"{key}:")
+    for f in sorted(groups[key]):
+        print(f"  {f}")
+
+flat_files = groups.get("flat", [])
+flat_ccds = []
+for f in flat_files:
+    bf = f.replace(".fits", "_b.fits")
+    if os.path.exists(bf):
+        flat_ccds.append(CCDData.read(bf, unit="adu"))
+
+if len(flat_ccds) == 0:
+    raise RuntimeError("No bias-subtracted flat files found (expected *_b.fits).")
+
+flat_combined = combine(flat_ccds, method="average")
+flat_combined.write("flat_spectral_b.fits", overwrite=True)
+
+flat = CCDData.read("flat_spectral_b.fits", unit="adu")
+flat_1d = np.median(flat.data, axis=0)
+x = np.arange(len(flat_1d))
+spline = UnivariateSpline(x, flat_1d, s=0.5 * np.std(flat_1d))
+flat_norm = flat_1d / spline(x)
+
+for fname in os.listdir("."):
+    if fname.lower().endswith("_b.fits"):
+        ccd = CCDData.read(fname, unit="adu")
+        corrected = ccd.divide(flat_combined)
+        corrected.write(fname.replace("_b.fits", "_bf.fits"), overwrite=True)
+
+
+def detect_spectra(fits_filename, row_range=(665, 675), peak_height_frac=0.3, peak_distance=20):
+    def estimate_fwhm(profile, peak_index):
+        half_max = profile[peak_index] / 2.0
+        left = np.where(profile[:peak_index] < half_max)[0]
+        right = np.where(profile[peak_index:] < half_max)[0]
+        if left.size > 0 and right.size > 0:
+            return (peak_index - left[-1]) + right[0]
+        return 5.0
+
+    with fits.open(fits_filename) as hdul:
+        data = hdul[0].data
+
+    rows = data[row_range[0]:row_range[1], :]
+    spatial_profile = np.mean(rows, axis=0)
+
+    threshold = np.max(spatial_profile) * peak_height_frac
+    peaks, _ = find_peaks(spatial_profile, height=threshold, distance=peak_distance)
+
+    fwhms = [estimate_fwhm(spatial_profile, p) for p in peaks]
+
+    for i, p in enumerate(peaks):
+        print(f"Peak {i+1}: Column {p}, Estimated FWHM = {fwhms[i]:.2f} px")
+
+    return peaks, fwhms, spatial_profile
+
+
+def trace_spectrum_ridge(data, fwhms, deg=3, plot=True):
+    def gaussian(x, amp, cen, wid, offset):
+        return amp * np.exp(-(x - cen) ** 2 / (2 * wid ** 2)) + offset
+
+    row_indices = np.arange(data.shape[0])
+    col_indices = np.arange(data.shape[1])
+
+    trace_positions = []
+    for r in row_indices:
+        profile = data[r, :]
+        amp_guess = np.max(profile) - np.min(profile)
+        cen_guess = np.argmax(profile)
+        wid_guess = max(2.0, float(np.mean(fwhms)) / 2.355)
+        offset_guess = np.min(profile)
+        p0 = [amp_guess, cen_guess, wid_guess, offset_guess]
+        try:
+            popt, _ = curve_fit(gaussian, col_indices, profile, p0=p0, maxfev=2000)
+            trace_positions.append(popt[1])
+        except Exception:
+            trace_positions.append(np.nan)
+
+    trace = np.array(trace_positions, dtype=float)
+    med = np.nanmedian(trace)
+    mad = np.nanmedian(np.abs(trace - med))
+    if mad == 0 or np.isnan(mad):
+        mask = ~np.isnan(trace)
+    else:
+        mask = np.abs(trace - med) < 3 * mad
+
+    masked_rows = row_indices[mask]
+    masked_trace = trace[mask]
+    valid = ~np.isnan(masked_trace)
+
+    valid_rows = masked_rows[valid]
+    valid_positions = masked_trace[valid]
+
+    if len(valid_rows) < (deg + 1):
+        deg = max(1, min(deg, len(valid_rows) - 1))
+
+    poly_fit = Polynomial.fit(valid_rows, valid_positions, deg=deg)
+    fit_values = poly_fit(row_indices)
+
+    fwhm = float(np.mean(fwhms)) if len(fwhms) else 5.0
+    aperture_regions = []
+    background_regions = []
+
+    for i, r in enumerate(row_indices):
+        center = float(fit_values[i])
+        a0 = int(center - fwhm)
+        a1 = int(center + fwhm)
+        l0 = int(center - 4 * fwhm)
+        l1 = int(center - 3 * fwhm)
+        r0 = int(center + 3 * fwhm)
+        r1 = int(center + 4 * fwhm)
+        aperture_regions.append((int(r), a0, a1))
+        background_regions.append((int(r), l0, l1, r0, r1))
+
+    center0 = float(np.nanmedian(fit_values))
+
+    if plot:
+        plt.figure(figsize=(10, 4))
+        plt.plot(valid_rows, valid_positions, "g.", label="trace points")
+        plt.plot(row_indices, fit_values, "r-", label="poly fit")
+        plt.xlabel("Row (dispersion axis)")
+        plt.ylabel("Column (spatial axis)")
+        plt.legend()
+        plt.grid(True)
+        plt.tight_layout()
+        plt.show()
+
+    return poly_fit, center0, aperture_regions, background_regions
+
+
+def extract_1d_spectrum(data, center, fwhms, poly_fit=None, subtract_background=True, show=True):
+    fwhm = float(np.mean(fwhms)) if len(fwhms) else 5.0
+    sigma = fwhm / 2.355
+
+    row_indices = np.arange(data.shape[0])
+    col_indices = np.arange(data.shape[1])
+
+    spec = []
+    for r in row_indices:
+        row_center = float(poly_fit(r)) if poly_fit is not None else float(center)
+        weights = np.exp(-0.5 * ((col_indices - row_center) / sigma) ** 2)
+
+        if subtract_background:
+            l0 = max(int(row_center - 4 * fwhm), 0)
+            l1 = min(int(row_center - 3 * fwhm), data.shape[1])
+            r0 = max(int(row_center + 3 * fwhm), 0)
+            r1 = min(int(row_center + 4 * fwhm), data.shape[1])
+            left_bg = data[r, l0:l1]
+            right_bg = data[r, r0:r1]
+            if left_bg.size == 0 or right_bg.size == 0:
+                bkg_level = 0.0
+            else:
+                bkg_level = float(np.median(np.concatenate([left_bg, right_bg])))
+        else:
+            bkg_level = 0.0
+
+        flux = np.sum((data[r, :] - bkg_level) * weights)
+        spec.append(flux)
+
+    spec = np.array(spec, dtype=float)
+
+    if show:
+        plt.figure(figsize=(10, 3))
+        plt.plot(row_indices, spec)
+        plt.xlabel("Row (pixel)")
+        plt.ylabel("Flux (weighted sum)")
+        plt.tight_layout()
+        plt.show()
+
+    return spec
+
+
+def interactive_and_auto_calibration_nonblocking(
+    fits_filename,
+    center,
+    fwhms,
+    poly_fit=None,
+    line_list_file="ctiohear.txt",
+    match_tolerance=5,
+    peak_height_factor=0.4,
+    poly_order=3,
+):
+    arc_data = fits.getdata(fits_filename)
+    arc_spec = extract_1d_spectrum(arc_data, center=center, fwhms=fwhms, poly_fit=poly_fit, subtract_background=True, show=False)
+
+    fig, ax = plt.subplots(figsize=(12, 4))
+    ax.plot(arc_spec)
+    ax.set_xlabel("Pixel")
+    ax.set_ylabel("Flux")
+    ax.set_title("Click peaks, enter wavelength, Submit; then Finish Calibration")
+
+    wavelength_input = Text(description="Wavelength:")
+    submit_button = Button(description="Submit")
+    finish_button = Button(description="Finish Calibration")
+    output = Output()
+    mapping_display = Output()
+    calibration_info = Output()
+
+    pixel_wavelength_map = {}
+    clicked_pixel = [None]
+    result = {"poly_solution": None, "rms_error": None, "auto_pixels": None, "auto_wavelengths": None}
+
+    def update_mapping_display():
+        with mapping_display:
+            mapping_display.clear_output()
+            if pixel_wavelength_map:
+                for p, wl in sorted(pixel_wavelength_map.items()):
+                    print(f"{p} -> {wl}")
+            else:
+                print("No mappings yet.")
+
+    def onclick(event):
+        if event.inaxes == ax and event.xdata is not None:
+            clicked_pixel[0] = int(event.xdata)
+            with output:
+                output.clear_output()
+                print(f"Clicked pixel: {clicked_pixel[0]}")
+
+    def on_submit(_):
+        if clicked_pixel[0] is None:
+            with output:
+                print("Click a peak first.")
+            return
+        try:
+            wl = float(wavelength_input.value)
+        except Exception:
+            with output:
+                print("Invalid wavelength.")
+            return
+        pixel_wavelength_map[int(clicked_pixel[0])] = wl
+        with output:
+            print(f"Mapped {clicked_pixel[0]} -> {wl}")
+        update_mapping_display()
+
+    def on_finish(_):
+        with calibration_info:
+            calibration_info.clear_output()
+
+        if len(pixel_wavelength_map) < 2:
+            with calibration_info:
+                print("Need at least 2 manual points.")
+            return
+
+        pixels = np.array(sorted(pixel_wavelength_map.keys()), dtype=float)
+        wls = np.array([pixel_wavelength_map[int(p)] for p in pixels], dtype=float)
+
+        coeffs = np.polyfit(pixels, wls, 1)
+        line_list = Table.read(line_list_file, format="ascii")
+        known_wavelengths = np.array(line_list[line_list.colnames[0]], dtype=float)
+        predicted_pixels = (known_wavelengths - coeffs[1]) / coeffs[0]
+
+        threshold = np.median(arc_spec) * peak_height_factor
+        peaks, _ = find_peaks(arc_spec, height=threshold)
+
+        auto_pixels = []
+        auto_wavelengths = []
+        for wl, pred_pix in zip(known_wavelengths, predicted_pixels):
+            if len(peaks) == 0:
+                continue
+            nearest = peaks[np.argmin(np.abs(peaks - pred_pix))]
+            if abs(nearest - pred_pix) < match_tolerance:
+                auto_pixels.append(float(nearest))
+                auto_wavelengths.append(float(wl))
+
+        auto_pixels = np.array(auto_pixels, dtype=float)
+        auto_wavelengths = np.array(auto_wavelengths, dtype=float)
+
+        if len(auto_pixels) < 2:
+            with calibration_info:
+                print("Not enough matched lines. Try different tolerance/threshold.")
+            return
+
+        idx = np.argsort(auto_pixels)
+        auto_pixels = auto_pixels[idx]
+        auto_wavelengths = auto_wavelengths[idx]
+
+        fit_order = int(min(len(auto_pixels) - 1, poly_order))
+        poly_coeffs = np.polyfit(auto_pixels, auto_wavelengths, fit_order)
+        poly_solution = np.poly1d(poly_coeffs)
+
+        fitted = poly_solution(auto_pixels)
+        residuals = auto_wavelengths - fitted
+        rms = float(np.sqrt(np.mean(residuals**2)))
+
+        result["poly_solution"] = poly_solution
+        result["rms_error"] = rms
+        result["auto_pixels"] = auto_pixels
+        result["auto_wavelengths"] = auto_wavelengths
+
+        with calibration_info:
+            print("Calibration complete")
+            print(f"Order: {fit_order}")
+            print(f"Coeffs: {poly_coeffs}")
+            print(f"RMS: {rms:.2f} Å")
+
+        fig1, ax1 = plt.subplots(figsize=(12, 4))
+        ax1.plot(arc_spec, label="Arc")
+        ax1.plot(peaks, arc_spec[peaks], "rx", label="Detected peaks")
+        ax1.plot(auto_pixels.astype(int), arc_spec[auto_pixels.astype(int)], "go", label="Matched")
+        for p, wl in zip(auto_pixels, auto_wavelengths):
+            ax1.text(p, arc_spec[int(p)] * 1.05, f"{wl:.0f}", color="green", fontsize=8, rotation=90)
+        ax1.set_xlabel("Pixel")
+        ax1.set_ylabel("Flux")
+        ax1.legend()
+        plt.tight_layout()
+        plt.show()
+
+        fig2, ax2 = plt.subplots(figsize=(10, 3))
+        ax2.plot(auto_pixels, residuals, "o-")
+        ax2.axhline(0, color="gray", linestyle="--")
+        ax2.set_xlabel("Pixel")
+        ax2.set_ylabel("Residual (Å)")
+        ax2.set_title(f"Residuals (RMS={rms:.2f} Å)")
+        plt.tight_layout()
+        plt.show()
+
+    fig.canvas.mpl_connect("button_press_event", onclick)
+    submit_button.on_click(on_submit)
+    finish_button.on_click(on_finish)
+
+    display(VBox([wavelength_input, submit_button, finish_button, output, mapping_display, calibration_info]))
+    plt.show()
+
+    return result
+
+
+def plot_calibrated_spectrum(frame_name, spectrum, poly_solution):
+    pix = np.arange(len(spectrum))
+    wl = poly_solution(pix)
+
+    balmer = {"Hα": 6563, "Hβ": 4861, "Hγ": 4340, "Hδ": 4102, "Hε": 3970}
+    helium = {"He I 4471": 4471, "He I 4713": 4713, "He I 4922": 4922, "He I 5016": 5016, "He I 5876": 5876, "He II 4686": 4686}
+    metals = {"Ca II K": 3934, "Ca II H": 3968, "Mg I b": 5175, "Na I D": 5890, "Fe I 4383": 4383, "Fe I 5270": 5270}
+
+    y_bottom = float(np.min(spectrum) + 0.05 * (np.max(spectrum) - np.min(spectrum)))
+
+    plt.figure(figsize=(10, 4))
+    plt.plot(wl, spectrum, label="Science")
+    for name, w in balmer.items():
+        if wl.min() <= w <= wl.max():
+            plt.axvline(w, linestyle="--", alpha=0.7)
+            plt.text(w, y_bottom, name, fontsize=9, rotation=90)
+    for name, w in helium.items():
+        if wl.min() <= w <= wl.max():
+            plt.axvline(w, linestyle="--", alpha=0.7)
+            plt.text(w, y_bottom, name, fontsize=8, rotation=90)
+    for name, w in metals.items():
+        if wl.min() <= w <= wl.max():
+            plt.axvline(w, linestyle="--", alpha=0.7)
+            plt.text(w, y_bottom, name, fontsize=8, rotation=90)
+    plt.xlabel("Wavelength (Å)")
+    plt.ylabel("Flux")
+    plt.title(f"{frame_name} calibrated spectrum")
+    plt.grid(True)
+    plt.tight_layout()
+
+    plot_png = f"{frame_name}_calibrated_spectrum_annotated.png"
+    plt.savefig(plot_png, dpi=300)
+    plt.show()
+
+    txt = f"{frame_name}_calibrated_spectrum.txt"
+    np.savetxt(txt, np.column_stack([wl, spectrum]), header="Wavelength(Å) Flux", fmt="%10.4f")
+
+    out_fits = f"{frame_name}_calibrated_spectrum.fits"
+    fits.PrimaryHDU(data=np.column_stack([wl, spectrum])).writeto(out_fits, overwrite=True)
+
+    print(f"Saved: {txt}, {out_fits}, {plot_png}")
+    return wl
+
+
+def flux_calibrate_spectrum(
+    science_wavelengths,
+    science_flux,
+    standard_file,
+    standard_counts,
+    normalize_at=5500,
+    wavelength_min=None,
+    wavelength_max=None,
+    smoothing_sigma=15,
+):
+    w = np.array(science_wavelengths, dtype=float)
+    f = np.array(science_flux, dtype=float)
+    c = np.array(standard_counts, dtype=float)
+
+    mask = np.ones_like(w, dtype=bool)
+    if wavelength_min is not None:
+        mask &= w >= float(wavelength_min)
+    if wavelength_max is not None:
+        mask &= w <= float(wavelength_max)
+
+    w = w[mask]
+    f = f[mask]
+    c = c[mask]
+
+    n = min(len(w), len(f), len(c))
+    w, f, c = w[:n], f[:n], c[:n]
+
+    c_smooth = gaussian_filter1d(c, sigma=smoothing_sigma)
+
+    std_data = np.loadtxt(standard_file)
+    std_wl = std_data[:, 0]
+    std_mag = std_data[:, 1]
+
+    F0 = 3.63e-9
+    std_flux = F0 * 10 ** (-0.4 * std_mag)
+
+    interp_std_flux = np.interp(w, std_wl, std_flux)
+    sens = interp_std_flux / np.where(c_smooth == 0, np.nan, c_smooth)
+    cal_flux = f * sens
+
+    norm_idx = int(np.argmin(np.abs(w - float(normalize_at))))
+    norm_factor = cal_flux[norm_idx]
+    if np.isfinite(norm_factor) and norm_factor != 0:
+        cal_flux = cal_flux / norm_factor
+
+    plt.figure(figsize=(10, 3))
+    plt.plot(w, sens)
+    plt.xlabel("Wavelength (Å)")
+    plt.ylabel("Sensitivity")
+    plt.tight_layout()
+    plt.show()
+
+    plt.figure(figsize=(10, 3))
+    plt.plot(w, cal_flux)
+    plt.axvline(float(normalize_at), linestyle="--", alpha=0.6)
+    plt.xlabel("Wavelength (Å)")
+    plt.ylabel("Relative Flux")
+    plt.tight_layout()
+    plt.show()
+
+    return cal_flux, sens, w
+
+
+def plot_flux_calibrated_spectrum(frame_name, calibrated_wavelengths, calibrated_flux):
+    wl = np.array(calibrated_wavelengths, dtype=float)
+    fl = np.array(calibrated_flux, dtype=float)
+
+    balmer = {"Hα": 6563, "Hβ": 4861, "Hγ": 4340, "Hδ": 4102, "Hε": 3970}
+    helium = {"He I 4471": 4471, "He I 4713": 4713, "He I 4922": 4922, "He I 5016": 5016, "He I 5876": 5876, "He II 4686": 4686}
+    metals = {"Ca II K": 3934, "Ca II H": 3968, "Mg I b": 5175, "Na I D": 5890, "Fe I 4383": 4383, "Fe I 5270": 5270}
+
+    y_bottom = float(np.min(fl) + 0.05 * (np.max(fl) - np.min(fl)))
+
+    plt.figure(figsize=(10, 4))
+    plt.plot(wl, fl, label="Flux-calibrated")
+    for name, w in balmer.items():
+        if wl.min() <= w <= wl.max():
+            plt.axvline(w, linestyle="--", alpha=0.7)
+            plt.text(w, y_bottom, name, fontsize=9, rotation=90)
+    for name, w in helium.items():
+        if wl.min() <= w <= wl.max():
+            plt.axvline(w, linestyle="--", alpha=0.7)
+            plt.text(w, y_bottom, name, fontsize=8, rotation=90)
+    for name, w in metals.items():
+        if wl.min() <= w <= wl.max():
+            plt.axvline(w, linestyle="--", alpha=0.7)
+            plt.text(w, y_bottom, name, fontsize=8, rotation=90)
+
+    plt.xlabel("Wavelength (Å)")
+    plt.ylabel("Relative Flux")
+    plt.title(f"{frame_name} flux-calibrated spectrum")
+    plt.grid(True)
+    plt.tight_layout()
+
+    plot_png = f"{frame_name}_flux_calibrated_annotated.png"
+    plt.savefig(plot_png, dpi=300)
+    plt.show()
+
+    txt = f"{frame_name}_flux_calibrated_spectrum.txt"
+    np.savetxt(txt, np.column_stack([wl, fl]), header="Wavelength(Å) Flux", fmt="%10.4f")
+
+    out_fits = f"{frame_name}_flux_calibrated_spectrum.fits"
+    fits.PrimaryHDU(data=np.column_stack([wl, fl])).writeto(out_fits, overwrite=True)
+
+    print(f"Saved: {txt}, {out_fits}, {plot_png}")
+    return wl
+
+
+frame_name = "but_388"
+arc_name = "but_397"
+standard_name = "but_382"
+
+frame_fits = frame_name + ".fits"
+arc_fits = arc_name + ".fits"
+std_fits = standard_name + ".fits"
+
+with fits.open(frame_fits) as hdul:
+    obj_data = hdul[0].data
+
+peaks, fwhms, profile = detect_spectra(frame_fits)
+poly_fit, center, aperture_regions, background_regions = trace_spectrum_ridge(obj_data, fwhms, deg=3, plot=True)
+object_spectrum = extract_1d_spectrum(obj_data, center=center, fwhms=fwhms, poly_fit=poly_fit, subtract_background=True, show=True)
+
+cal_result = interactive_and_auto_calibration_nonblocking(
+    fits_filename=arc_fits,
+    center=center,
+    fwhms=fwhms,
+    poly_fit=poly_fit,
+    line_list_file="ctiohear.txt",
+    match_tolerance=3,
+    peak_height_factor=0.4,
+    poly_order=3,
+)
+
+poly_solution = cal_result["poly_solution"]
+rms_error = cal_result["rms_error"]
+print("RMS (Å):", rms_error)
+
+if poly_solution is not None:
+    calibrated_wavelengths = plot_calibrated_spectrum(frame_name, object_spectrum, poly_solution)
+
+with fits.open(std_fits) as hdul:
+    std_data = hdul[0].data
+
+std_peaks, std_fwhms, _ = detect_spectra(std_fits)
+std_poly_fit, std_center, _, _ = trace_spectrum_ridge(std_data, std_fwhms, deg=3, plot=False)
+feige34_counts = extract_1d_spectrum(std_data, center=std_center, fwhms=std_fwhms, poly_fit=std_poly_fit, subtract_background=True, show=True)
+
+if poly_solution is not None:
+    calibrated_flux, sensitivity_curve, filtered_wavelengths = flux_calibrate_spectrum(
+        science_wavelengths=calibrated_wavelengths,
+        science_flux=object_spectrum,
+        standard_file="feige34.txt",
+        standard_counts=feige34_counts,
+        normalize_at=5500,
+        wavelength_min=None,
+        wavelength_max=None,
+        smoothing_sigma=15,
+    )
+    plot_flux_calibrated_spectrum(frame_name, filtered_wavelengths, calibrated_flux)
